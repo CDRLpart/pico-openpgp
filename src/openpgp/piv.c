@@ -274,6 +274,7 @@ int piv_unload() {
 }
 
 void select_piv_aid() {
+    res_APDU_size = 0;
     res_APDU[res_APDU_size++] = 0x61;
     res_APDU[res_APDU_size++] = 0; //filled later
     res_APDU[res_APDU_size++] = 0x4F;
@@ -288,6 +289,7 @@ void select_piv_aid() {
     res_APDU[res_APDU_size++] = 0x50;
     res_APDU[res_APDU_size++] = strlen(app_label);
     memcpy(res_APDU + res_APDU_size, app_label, strlen(app_label));
+    res_APDU_size += strlen(app_label);
 
     res_APDU[res_APDU_size++] = 0xAC;
     res_APDU[res_APDU_size++] = 12;
@@ -298,6 +300,7 @@ void select_piv_aid() {
     res_APDU[res_APDU_size++] = 0x6;
     res_APDU[res_APDU_size++] = 1;
     res_APDU[res_APDU_size++] = 0x00;
+    res_APDU[1] = (uint8_t)(res_APDU_size - 2);
 }
 
 int piv_select_aid(app_t *a, uint8_t force) {
@@ -306,6 +309,7 @@ int piv_select_aid(app_t *a, uint8_t force) {
     a->unload = piv_unload;
     init_piv();
     select_piv_aid();
+    apdu.ne = res_APDU_size;
     return PICOKEY_OK;
 }
 
@@ -396,7 +400,9 @@ static int cmd_get_data() {
         fid <<= 8;
         fid |= apdu.data[2 + lt];
     }
-    if ((fid & 0xFFFF00) != 0x5FC100 && (fid & 0xFFFF) != EF_PIV_BITGT && (fid & 0xFFFF) != EF_PIV_DISCOVERY && (fid & 0xFFFF) != EF_PIV_ATTESTATION) {
+    if ((fid & 0xFFFF00) != 0x5FC100 && (fid & 0xFFFF00) != 0x5FFF00 &&
+        (fid & 0xFFFF) != EF_PIV_BITGT && (fid & 0xFFFF) != EF_PIV_DISCOVERY &&
+        (fid & 0xFFFF) != EF_PIV_ATTESTATION) {
         return SW_FILE_NOT_FOUND();
     }
     file_t *ef = NULL;
@@ -672,8 +678,17 @@ static int cmd_authenticate() {
             }
         }
     }
-    if (a81.data) {
-        if (!a81.len) {
+    asn1_ctx_t *a_asym = NULL;
+    if (key_ref != EF_PIV_KEY_CARDMGM) {
+        if (a81.data) {
+            a_asym = &a81;
+        }
+        else if (a82.data) {
+            a_asym = &a82;
+        }
+    }
+    if (a_asym) {
+        if (!a_asym->len) {
             memcpy(challenge, random_bytes_get(sizeof(challenge)), sizeof(challenge));
             res_APDU[res_APDU_size++] = 0x7C;
             res_APDU[res_APDU_size++] = chal_len + 2;
@@ -705,7 +720,7 @@ static int cmd_authenticate() {
                     memcpy(res_APDU, "\x7C\x82\x00\x00\x82\x82\x00\x00", 8);
                     res_APDU_size = 8;
                 }
-                r = mbedtls_rsa_private(&ctx, random_gen, NULL, a81.data, res_APDU + res_APDU_size);
+                r = mbedtls_rsa_private(&ctx, random_gen, NULL, a_asym->data, res_APDU + res_APDU_size);
                 mbedtls_rsa_free(&ctx);
                 if (algo == PIV_ALGO_RSA1024) {
                     res_APDU[res_APDU_size - 1] = olen;
@@ -733,7 +748,7 @@ static int cmd_authenticate() {
                 size_t olen = 0;
                 memcpy(res_APDU, "\x7C\x00\x82\x00", 4);
                 res_APDU_size = 4;
-                r = mbedtls_ecdsa_write_signature(&ctx, algo == PIV_ALGO_ECCP256 ? MBEDTLS_MD_SHA256 : MBEDTLS_MD_SHA384, a81.data, a81.len, res_APDU + res_APDU_size, MBEDTLS_ECDSA_MAX_LEN, &olen, random_gen, NULL);
+                r = mbedtls_ecdsa_write_signature(&ctx, algo == PIV_ALGO_ECCP256 ? MBEDTLS_MD_SHA256 : MBEDTLS_MD_SHA384, a_asym->data, a_asym->len, res_APDU + res_APDU_size, MBEDTLS_ECDSA_MAX_LEN, &olen, random_gen, NULL);
                 mbedtls_ecdsa_free(&ctx);
                 res_APDU[res_APDU_size - 1] = olen;
                 res_APDU[res_APDU_size - 3] = olen + 2;
@@ -748,7 +763,7 @@ static int cmd_authenticate() {
                 res_APDU_size = 4;
                 int r = 0;
                 if (algo == PIV_ALGO_3DES) {
-                    if (a81.len % 8 != 0) {
+                    if (a_asym->len % 8 != 0) {
                         return SW_DATA_INVALID();
                     }
                     mbedtls_des3_context ctx;
@@ -758,12 +773,12 @@ static int cmd_authenticate() {
                         mbedtls_des3_free(&ctx);
                         return SW_EXEC_ERROR();
                     }
-                    r = mbedtls_des3_crypt_ecb(&ctx, a81.data, res_APDU + res_APDU_size);
+                    r = mbedtls_des3_crypt_ecb(&ctx, a_asym->data, res_APDU + res_APDU_size);
                     mbedtls_des3_free(&ctx);
                     res_APDU_size += 8;
                 }
                 else {
-                    if (a81.len % 16 != 0) {
+                    if (a_asym->len % 16 != 0) {
                         return SW_DATA_INVALID();
                     }
                     mbedtls_aes_context ctx;
@@ -773,7 +788,7 @@ static int cmd_authenticate() {
                         mbedtls_aes_free(&ctx);
                         return SW_EXEC_ERROR();
                     }
-                    r = mbedtls_aes_crypt_ecb(&ctx, MBEDTLS_AES_ENCRYPT, a81.data, res_APDU + res_APDU_size);
+                    r = mbedtls_aes_crypt_ecb(&ctx, MBEDTLS_AES_ENCRYPT, a_asym->data, res_APDU + res_APDU_size);
                     mbedtls_aes_free(&ctx);
                     res_APDU_size += 16;
                 }
@@ -783,14 +798,11 @@ static int cmd_authenticate() {
             }
         }
     }
-    if (a82.data) {
+    if (a82.data && key_ref == EF_PIV_KEY_CARDMGM) {
         if (!a82.len) {
             // Should be handled by a81 or a80
         }
         else {
-            if (key_ref != EF_PIV_KEY_CARDMGM) {
-                return SW_INCORRECT_P1P2();
-            }
             if (!has_challenge) {
                 return SW_INCORRECT_PARAMS();
             }
@@ -957,7 +969,7 @@ static int cmd_put_data() {
         return SW_WRONG_DATA();
     }
     if (a5c.data && a53.data) {
-        if (a5c.len != 3 || a5c.data[0] != 0x5F || a5c.data[1] != 0xC1) {
+        if (a5c.len != 3 || a5c.data[0] != 0x5F || (a5c.data[1] != 0xC1 && a5c.data[1] != 0xFF)) {
             return SW_WRONG_DATA();
         }
         uint16_t fid = (a5c.data[1] << 8 | a5c.data[2]);
@@ -1324,8 +1336,12 @@ int piv_process_apdu() {
     sm_unwrap();
     for (const cmd_t *cmd = cmds; cmd->ins != 0x00; cmd++) {
         if (cmd->ins == INS(apdu)) {
+            res_APDU_size = 0;
             int r = cmd->cmd_handler();
             sm_wrap();
+            if (r == make_uint16_t_be(0x90, 0x00) && res_APDU_size > 0 && apdu.ne < res_APDU_size) {
+                apdu.ne = res_APDU_size;
+            }
             return r;
         }
     }
